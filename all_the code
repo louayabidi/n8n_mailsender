@@ -1,0 +1,467 @@
+node 1 : Extract Email Data :
+
+// Get the data
+const item = $input.item.json;
+
+console.log('=== EMAIL PROCESSING START ===');
+console.log('Email ID:', item.id);
+console.log('Labels:', item.labelIds);
+
+let emailFrom = '';
+let subject = '';
+let body = '';
+
+// Extract FROM email - handle all formats
+if (item.from) {
+  if (typeof item.from === 'string') {
+    const match = item.from.match(/<([^>]+)>/);
+    emailFrom = match ? match[1].trim() : item.from.trim();
+  } else if (typeof item.from === 'object') {
+    if (item.from.value && Array.isArray(item.from.value) && item.from.value[0]?.address) {
+      emailFrom = item.from.value[0].address;
+    } else if (item.from.text) {
+      const match = item.from.text.match(/<([^>]+)>/);
+      emailFrom = match ? match[1].trim() : item.from.text.trim();
+    } else if (item.from.address) {
+      emailFrom = item.from.address;
+    }
+  }
+}
+
+// Fallback to headers
+if (!emailFrom && item.headers?.from) {
+  const fromHeader = item.headers.from.replace('From: ', '');
+  const match = fromHeader.match(/<([^>]+)>/);
+  emailFrom = match ? match[1].trim() : fromHeader.trim();
+}
+
+console.log('Extracted FROM:', emailFrom);
+
+if (!emailFrom) {
+  console.log(' SKIPPED: Could not extract sender email');
+  throw new Error('Could not extract sender email address');
+}
+
+// Skip automated emails
+const automatedPatterns = [
+  'no-reply',
+  'noreply',
+  'do-not-reply',
+  'mailer-daemon',
+  'postmaster'
+];
+
+if (automatedPatterns.some(pattern => emailFrom.toLowerCase().includes(pattern))) {
+  console.log(' SKIPPED: Automated email address');
+  throw new Error('Skipping automated email address');
+}
+
+// Extract SUBJECT
+subject = item.subject || '';
+if (!subject && item.headers?.subject) {
+  subject = item.headers.subject.replace('Subject: ', '');
+}
+
+// Skip if subject already has multiple "Re:" (avoid re-replying)
+const reCount = (subject.match(/Re:/gi) || []).length;
+if (reCount >= 2) {
+  console.log(' SKIPPED: Already replied (multiple Re:)');
+  throw new Error('Skipping - already replied to this thread');
+}
+
+// Extract BODY - prioritize full text content
+if (item.textPlain) {
+  body = item.textPlain;
+} else if (item.text) {
+  body = item.text;
+} else if (item.bodyPlain) {
+  body = item.bodyPlain;
+} else if (item.html) {
+  body = item.html
+    .replace(/<style[^>]*>.*?<\/style>/gis, '')
+    .replace(/<script[^>]*>.*?<\/script>/gis, '')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+} else if (item.snippet) {
+  body = item.snippet;
+}
+
+// Clean HTML entities
+body = body
+  .replace(/&#39;/g, "'")
+  .replace(/&quot;/g, '"')
+  .replace(/&amp;/g, '&')
+  .replace(/&lt;/g, '<')
+  .replace(/&gt;/g, '>')
+  .replace(/&apos;/g, "'")
+  .replace(/&eacute;/g, 'é')
+  .replace(/&egrave;/g, 'è')
+  .replace(/&agrave;/g, 'à')
+  .replace(/&ccedil;/g, 'ç')
+  .replace(/&uuml;/g, 'ü')
+  .replace(/&ouml;/g, 'ö')
+  .replace(/\r\n/g, '\n')
+  .replace(/\n+/g, '\n')
+  .trim();
+
+// Remove n8n signature from previous replies
+body = body.replace(/---\s*This email was sent automatically with n8n.*$/s, '').trim();
+
+// Remove quoted replies (lines starting with >)
+body = body.split('\n')
+  .filter(line => !line.trim().startsWith('>'))
+  .join('\n')
+  .trim();
+
+// Validate
+if (!body || body.length < 5) {
+  body = 'Email sans contenu textuel';
+}
+
+console.log(' PROCESSING EXTERNAL EMAIL');
+console.log('✓ From:', emailFrom);
+console.log('✓ Subject:', subject);
+console.log('✓ Body length:', body.length);
+console.log('✓ Body preview:', body.substring(0, 150));
+console.log('=== EMAIL PROCESSING END ===');
+
+return {
+  emailFrom: emailFrom,
+  subject: subject || 'Sans sujet',
+  body: body,
+  emailId: item.id
+};
+
+
+node 2 : prepare ai request ( code in javascript) 
+
+// Get email data
+const emailData = $input.item.json;
+
+// Function to escape JSON strings properly
+function escapeJson(str) {
+  if (!str) return '';
+  return str
+    .replace(/\\/g, '\\\\')  // Escape backslashes
+    .replace(/"/g, '\\"')    // Escape quotes
+    .replace(/\n/g, '\\n')    // Escape newlines
+    .replace(/\r/g, '\\r')    // Escape carriage returns
+    .replace(/\t/g, '\\t');   // Escape tabs
+}
+
+// Build the API request payload
+const payload = {
+  model: "llama-3.3-70b-versatile",
+  messages: [
+    {
+      role: "system",
+      content:
+        "You are YOUR_NAME_HERE, a professional assistant who replies to emails in English in a courteous and efficient manner. Respond in a personalized and relevant way based on the content of the received email. Always sign your emails with 'Kind regards, YOUR_NAME_HERE'."
+    },
+    {
+      role: "user",
+      content: `Respond professionally to the following email received from ${emailData.emailFrom}. Sujet: ${emailData.subject}. Contenu: ${emailData.body}`
+    }
+  ],
+  temperature: 0.7,
+  max_tokens: 500
+};
+
+return {
+  emailFrom: emailData.emailFrom,
+  subject: emailData.subject,
+  body: emailData.body,
+  emailId: emailData.emailId,
+  apiPayload: payload
+};
+
+
+
+node 3 : Process the response
+
+// Get the AI response
+const aiData = $input.item.json;
+
+// Handle array or single object
+const aiItem = Array.isArray(aiData) ? aiData[0] : aiData;
+
+// Extract the message content
+const aiResponse = aiItem.choices[0].message.content;
+
+// Get the email data from Prepare AI Request node
+const emailData = $node['Prepare AI Request'].json;
+
+console.log('=== AI RESPONSE GENERATED ===');
+console.log('Response length:', aiResponse.length);
+console.log('Replying to:', emailData.emailFrom);
+
+// Return combined data
+return {
+  emailFrom: emailData.emailFrom,
+  subject: emailData.subject,
+  aiResponse: aiResponse,
+  emailId: emailData.emailId
+};
+
+
+
+
+
+
+ALL THE WORKFLOW CODE :
+
+{
+  "name": "mail sender",
+  "nodes": [
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.groq.com/openai/v1/chat/completions",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "Bearer YOUR_GROQ_API_KEY"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.apiPayload) }}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        416,
+        64
+      ],
+      "id": "12b7cedf-7af6-4571-964a-701b76b0f7ea",
+      "name": "ai generator"
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $('Extract Email Data').item.json.emailFrom }}",
+        "subject": "=Re: {{ $('Extract Email Data').item.json.subject }}",
+        "message": "={{ $json.aiResponse }}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.2,
+      "position": [
+        800,
+        80
+      ],
+      "id": "ca80092a-7415-4192-a2ed-53fa93f7610e",
+      "name": "Gmail sender",
+      "webhookId": "24a6ec5a-1b62-4abc-bb5d-4b7d32868e94",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "YOUR_GMAIL_CREDENTIAL_ID",
+          "name": "Gmail account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 1
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.3,
+      "position": [
+        -464,
+        112
+      ],
+      "id": "8ee09852-9ed6-46cb-a99e-145d4ade75b9",
+      "name": "Every minute"
+    },
+    {
+      "parameters": {
+        "operation": "getAll",
+        "limit": 10,
+        "simple": false,
+        "filters": {},
+        "options": {}
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.2,
+      "position": [
+        -240,
+        80
+      ],
+      "id": "9c50d7b1-7d01-4749-a7c2-d206b8b0391d",
+      "name": "Get Unread messages",
+      "webhookId": "3c5634df-295b-4d81-ba50-c6edbb9ef23a",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "YOUR_GMAIL_CREDENTIAL_ID",
+          "name": "Gmail account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Get the AI response\nconst aiData = $input.item.json;\n\n// Handle array or single object\nconst aiItem = Array.isArray(aiData) ? aiData[0] : aiData;\n\n// Extract the message content\nconst aiResponse = aiItem.choices[0].message.content;\n\n// Get the email data from Prepare AI Request node\nconst emailData = $node['Prepare AI Request'].json;\n\nconsole.log('=== AI RESPONSE GENERATED ===');\nconsole.log('Response length:', aiResponse.length);\nconsole.log('Replying to:', emailData.emailFrom);\n\n// Return combined data\nreturn {\n  emailFrom: emailData.emailFrom,\n  subject: emailData.subject,\n  aiResponse: aiResponse,\n  emailId: emailData.emailId\n};"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        624,
+        80
+      ],
+      "id": "0bfabb41-7455-4615-b7e8-351105f01a52",
+      "name": "Process the response"
+    },
+    {
+      "parameters": {
+        "operation": "markAsRead",
+        "messageId": "={{ $('Extract Email Data').item.json.emailId }}"
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.2,
+      "position": [
+        1008,
+        80
+      ],
+      "id": "1217f952-a564-42bf-ad20-2359e44c9d55",
+      "name": "Mark a message as read",
+      "webhookId": "e3144161-7306-4316-b630-54707d890dce",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "YOUR_GMAIL_CREDENTIAL_ID",
+          "name": "Gmail account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Get email data\nconst emailData = $input.item.json;\n\n// Function to escape JSON strings properly\nfunction escapeJson(str) {\n  if (!str) return '';\n  return str\n    .replace(/\\\\/g, '\\\\\\\\')  // Escape backslashes\n    .replace(/\"/g, '\\\\\"')    // Escape quotes\n    .replace(/\\n/g, '\\\\n')    // Escape newlines\n    .replace(/\\r/g, '\\\\r')    // Escape carriage returns\n    .replace(/\\t/g, '\\\\t');   // Escape tabs\n}\n\n// Build the API request payload\nconst payload = {\n  model: \"llama-3.3-70b-versatile\",\n  messages: [\n    {\n      role: \"system\",\n      content:\n        \"You are YOUR_NAME_HERE, a professional assistant who replies to emails in English in a courteous and efficient manner. Respond in a personalized and relevant way based on the content of the received email. Always sign your emails with 'Kind regards, YOUR_NAME_HERE'.\"\n    },\n    {\n      role: \"user\",\n      content: `Respond professionally to the following email received from ${emailData.emailFrom}. Sujet: ${emailData.subject}. Contenu: ${emailData.body}`\n    }\n  ],\n  temperature: 0.7,\n  max_tokens: 500\n};\n\nreturn {\n  emailFrom: emailData.emailFrom,\n  subject: emailData.subject,\n  body: emailData.body,\n  emailId: emailData.emailId,\n  apiPayload: payload\n};"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        208,
+        80
+      ],
+      "id": "37127416-e2ee-41c9-827e-3c3ad07434b2",
+      "name": "Prepare AI Request"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Get the data\nconst item = $input.item.json;\n\nconsole.log('=== EMAIL PROCESSING START ===');\nconsole.log('Email ID:', item.id);\nconsole.log('Labels:', item.labelIds);\n\nlet emailFrom = '';\nlet subject = '';\nlet body = '';\n\n// Extract FROM email - handle all formats\nif (item.from) {\n  if (typeof item.from === 'string') {\n    const match = item.from.match(/<([^>]+)>/);\n    emailFrom = match ? match[1].trim() : item.from.trim();\n  } else if (typeof item.from === 'object') {\n    if (item.from.value && Array.isArray(item.from.value) && item.from.value[0]?.address) {\n      emailFrom = item.from.value[0].address;\n    } else if (item.from.text) {\n      const match = item.from.text.match(/<([^>]+)>/);\n      emailFrom = match ? match[1].trim() : item.from.text.trim();\n    } else if (item.from.address) {\n      emailFrom = item.from.address;\n    }\n  }\n}\n\n// Fallback to headers\nif (!emailFrom && item.headers?.from) {\n  const fromHeader = item.headers.from.replace('From: ', '');\n  const match = fromHeader.match(/<([^>]+)>/);\n  emailFrom = match ? match[1].trim() : fromHeader.trim();\n}\n\nconsole.log('Extracted FROM:', emailFrom);\n\nif (!emailFrom) {\n  console.log(' SKIPPED: Could not extract sender email');\n  throw new Error('Could not extract sender email address');\n}\n\n// Skip automated emails\nconst automatedPatterns = [\n  'no-reply',\n  'noreply',\n  'do-not-reply',\n  'mailer-daemon',\n  'postmaster'\n];\n\nif (automatedPatterns.some(pattern => emailFrom.toLowerCase().includes(pattern))) {\n  console.log(' SKIPPED: Automated email address');\n  throw new Error('Skipping automated email address');\n}\n\n// Extract SUBJECT\nsubject = item.subject || '';\nif (!subject && item.headers?.subject) {\n  subject = item.headers.subject.replace('Subject: ', '');\n}\n\n// Skip if subject already has multiple \"Re:\" (avoid re-replying)\nconst reCount = (subject.match(/Re:/gi) || []).length;\nif (reCount >= 2) {\n  console.log(' SKIPPED: Already replied (multiple Re:)');\n  throw new Error('Skipping - already replied to this thread');\n}\n\n// Extract BODY - prioritize full text content\nif (item.textPlain) {\n  body = item.textPlain;\n} else if (item.text) {\n  body = item.text;\n} else if (item.bodyPlain) {\n  body = item.bodyPlain;\n} else if (item.html) {\n  body = item.html\n    .replace(/<style[^>]*>.*?<\\/style>/gis, '')\n    .replace(/<script[^>]*>.*?<\\/script>/gis, '')\n    .replace(/<[^>]+>/g, ' ')\n    .replace(/\\s+/g, ' ')\n    .trim();\n} else if (item.snippet) {\n  body = item.snippet;\n}\n\n// Clean HTML entities\nbody = body\n  .replace(/&#39;/g, \"'\")\n  .replace(/&quot;/g, '\"')\n  .replace(/&amp;/g, '&')\n  .replace(/&lt;/g, '<')\n  .replace(/&gt;/g, '>')\n  .replace(/&apos;/g, \"'\")\n  .replace(/&eacute;/g, 'é')\n  .replace(/&egrave;/g, 'è')\n  .replace(/&agrave;/g, 'à')\n  .replace(/&ccedil;/g, 'ç')\n  .replace(/&uuml;/g, 'ü')\n  .replace(/&ouml;/g, 'ö')\n  .replace(/\\r\\n/g, '\\n')\n  .replace(/\\n+/g, '\\n')\n  .trim();\n\n// Remove n8n signature from previous replies\nbody = body.replace(/---\\s*This email was sent automatically with n8n.*$/s, '').trim();\n\n// Remove quoted replies (lines starting with >)\nbody = body.split('\\n')\n  .filter(line => !line.trim().startsWith('>'))\n  .join('\\n')\n  .trim();\n\n// Validate\nif (!body || body.length < 5) {\n  body = 'Email sans contenu textuel';\n}\n\nconsole.log(' PROCESSING EXTERNAL EMAIL');\nconsole.log('✓ From:', emailFrom);\nconsole.log('✓ Subject:', subject);\nconsole.log('✓ Body length:', body.length);\nconsole.log('✓ Body preview:', body.substring(0, 150));\nconsole.log('=== EMAIL PROCESSING END ===');\n\nreturn {\n  emailFrom: emailFrom,\n  subject: subject || 'Sans sujet',\n  body: body,\n  emailId: item.id\n};"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        0,
+        80
+      ],
+      "id": "2fef3fff-3ef0-4a47-b09d-3756944f338b",
+      "name": "Extract Email Data"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "ai generator": {
+      "main": [
+        [
+          {
+            "node": "Process the response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Every minute": {
+      "main": [
+        [
+          {
+            "node": "Get Unread messages",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Unread messages": {
+      "main": [
+        [
+          {
+            "node": "Extract Email Data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Process the response": {
+      "main": [
+        [
+          {
+            "node": "Gmail sender",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gmail sender": {
+      "main": [
+        [
+          {
+            "node": "Mark a message as read",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare AI Request": {
+      "main": [
+        [
+          {
+            "node": "ai generator",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Email Data": {
+      "main": [
+        [
+          {
+            "node": "Prepare AI Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "versionId": "17c106d8-a6e7-4706-8ef7-0d524054d084",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "YOUR_INSTANCE_ID"
+  },
+  "id": "BvnrwQvU55c78C74",
+  "tags": []
+}
